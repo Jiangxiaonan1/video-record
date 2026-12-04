@@ -12,7 +12,9 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.videorecord.app.data.SettingsRepository
+import com.videorecord.app.log.AppLogger
 import com.videorecord.app.recorder.RecordingConfig
+import com.videorecord.app.ui.log.LogScreen
 import com.videorecord.app.ui.record.RecordScreen
 import com.videorecord.app.ui.settings.SettingsScreen
 import com.videorecord.app.ui.theme.VideoRecordTheme
@@ -22,6 +24,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        AppLogger.i("MainActivity", "onCreate")
         setContent {
             VideoRecordTheme {
                 val repo = remember { SettingsRepository(applicationContext) }
@@ -35,7 +38,8 @@ class MainActivity : ComponentActivity() {
                     composable("record") {
                         RecordScreen(
                             config = config,
-                            onOpenSettings = { navController.navigate("settings") }
+                            onOpenSettings = { navController.navigate("settings") },
+                            onOpenLogs = { navController.navigate("logs") }
                         )
                     }
                     composable("settings") {
@@ -49,6 +53,9 @@ class MainActivity : ComponentActivity() {
                             },
                             onBack = { navController.popBackStack() }
                         )
+                    }
+                    composable("logs") {
+                        LogScreen(onBack = { navController.popBackStack() })
                     }
                 }
             }

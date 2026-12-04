@@ -11,10 +11,10 @@ import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.IBinder
-import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.videorecord.app.MainActivity
 import com.videorecord.app.R
+import com.videorecord.app.log.AppLogger
 import com.videorecord.app.recorder.AudioSourceMode
 import com.videorecord.app.recorder.RecordingConfig
 import com.videorecord.app.recorder.ResolvedVideoParams
@@ -94,14 +94,15 @@ class RecordingForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannel()
+        AppLogger.i(TAG, "service onCreate")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        AppLogger.d(TAG, "onStartCommand action=${intent?.action}")
         when (intent?.action) {
             ACTION_START -> handleStart(intent)
             ACTION_STOP -> handleStop()
             else -> {
-                // Ensure we are in foreground if somehow started without action.
                 promoteForeground("录屏服务运行中")
             }
         }
@@ -110,7 +111,7 @@ class RecordingForegroundService : Service() {
 
     private fun handleStart(intent: Intent) {
         if (recorder != null) {
-            Log.w(TAG, "already recording")
+            AppLogger.w(TAG, "already recording, ignore duplicate start")
             return
         }
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0)
@@ -121,6 +122,7 @@ class RecordingForegroundService : Service() {
             intent.getParcelableExtra(EXTRA_RESULT_DATA)
         }
         if (data == null) {
+            AppLogger.e(TAG, "missing MediaProjection result data")
             _state.value = RecordingState.Error("缺少 MediaProjection 授权数据")
             stopSelf()
             return
@@ -131,12 +133,14 @@ class RecordingForegroundService : Service() {
             intent.getStringExtra(EXTRA_AUDIO_SOURCE) ?: AudioSourceMode.NONE.name
         )
         val config = RecordingConfig(qualityId = qualityId, audioSource = audioSource)
+        AppLogger.i(TAG, "handleStart quality=$qualityId audio=${audioSource.name}")
 
         promoteForeground(getString(R.string.notification_recording))
 
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = mpm.getMediaProjection(resultCode, data)
         if (projection == null) {
+            AppLogger.e(TAG, "getMediaProjection returned null")
             _state.value = RecordingState.Error("无法获取 MediaProjection")
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
@@ -149,6 +153,11 @@ class RecordingForegroundService : Service() {
             config = config,
             listener = object : ScreenRecorder.Listener {
                 override fun onStarted(params: ResolvedVideoParams, outputName: String) {
+                    AppLogger.i(
+                        TAG,
+                        "recording started file=$outputName " +
+                            "${params.width}x${params.height}@${params.fps}"
+                    )
                     _state.value = RecordingState.Recording(outputName, params)
                     if (params.downgradeMessage != null) {
                         _lastMessage.value = params.downgradeMessage
@@ -157,6 +166,7 @@ class RecordingForegroundService : Service() {
                 }
 
                 override fun onStopped(success: Boolean, message: String?) {
+                    AppLogger.i(TAG, "recording stopped success=$success message=${message ?: "-"}")
                     _state.value = RecordingState.Finished(success, message)
                     if (message != null) _lastMessage.value = message
                     recorder = null
@@ -165,6 +175,7 @@ class RecordingForegroundService : Service() {
                 }
 
                 override fun onError(message: String) {
+                    AppLogger.e(TAG, "recording error: $message")
                     _state.value = RecordingState.Error(message)
                     _lastMessage.value = message
                 }
@@ -175,6 +186,7 @@ class RecordingForegroundService : Service() {
     }
 
     private fun handleStop() {
+        AppLogger.i(TAG, "handleStop")
         recorder?.stop()
         recorder = null
     }

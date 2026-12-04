@@ -3,10 +3,9 @@ package com.videorecord.app.recorder
 import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaFormat
-import android.media.MediaMuxer
 import android.media.projection.MediaProjection
 import android.os.Build
-import android.util.Log
+import com.videorecord.app.log.AppLogger
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -121,7 +120,7 @@ class AudioPipeline(
                     }
                 }
             } catch (t: Throwable) {
-                Log.e(TAG, "capture loop error", t)
+                AppLogger.e(TAG, "capture loop error mode=$mode", t)
                 break
             }
         }

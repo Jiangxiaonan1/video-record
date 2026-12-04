@@ -28,6 +28,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.videorecord.app.log.AppLogger
 import com.videorecord.app.recorder.RecordingConfig
 import com.videorecord.app.service.RecordingForegroundService
 import com.videorecord.app.util.PermissionHelper
@@ -35,7 +36,8 @@ import com.videorecord.app.util.PermissionHelper
 @Composable
 fun RecordScreen(
     config: RecordingConfig,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenLogs: () -> Unit
 ) {
     val context = LocalContext.current
     val state by RecordingForegroundService.state.collectAsStateWithLifecycle()
@@ -53,7 +55,10 @@ fun RecordScreen(
     ) { result ->
         val denied = result.filterValues { !it }.keys
         if (denied.isNotEmpty()) {
+            AppLogger.w("RecordScreen", "permissions denied: $denied")
             Toast.makeText(context, "需要授予权限才能录制", Toast.LENGTH_SHORT).show()
+        } else {
+            AppLogger.i("RecordScreen", "permissions granted")
         }
     }
 
@@ -61,6 +66,10 @@ fun RecordScreen(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            AppLogger.i(
+                "RecordScreen",
+                "projection granted, start quality=${config.qualityId} audio=${config.audioSource.name}"
+            )
             RecordingForegroundService.start(
                 context = context,
                 resultCode = result.resultCode,
@@ -68,6 +77,7 @@ fun RecordScreen(
                 config = config
             )
         } else {
+            AppLogger.w("RecordScreen", "projection denied resultCode=${result.resultCode}")
             Toast.makeText(context, "未授权屏幕录制", Toast.LENGTH_SHORT).show()
         }
     }
@@ -143,6 +153,14 @@ fun RecordScreen(
             shape = RoundedCornerShape(14.dp)
         ) {
             Text("画质与声音设置")
+        }
+
+        OutlinedButton(
+            onClick = onOpenLogs,
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Text("运行日志")
         }
     }
 }

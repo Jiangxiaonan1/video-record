@@ -8,8 +8,9 @@ import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.projection.MediaProjection
 import android.util.DisplayMetrics
-import android.util.Log
 import android.view.WindowManager
+import com.videorecord.app.log.AppLogger
+import com.videorecord.app.log.RecordingStats
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
@@ -47,6 +48,7 @@ class ScreenRecorder(
     private var audioTrack = -1
     private var muxerStarted = false
     private val running = AtomicBoolean(false)
+    private val stats = RecordingStats()
 
     /** Surface 编码器给出的往往是绝对时间戳，需减去首帧基准归零。 */
     private var videoPtsBaseUs = -1L
@@ -58,14 +60,21 @@ class ScreenRecorder(
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
-            Log.w(TAG, "MediaProjection revoked")
+            AppLogger.w(TAG, "MediaProjection revoked by system")
             stopInternal(success = false, message = "屏幕录制授权已撤销")
         }
     }
 
     fun start() {
-        if (!running.compareAndSet(false, true)) return
+        if (!running.compareAndSet(false, true)) {
+            AppLogger.w(TAG, "start ignored: already running")
+            return
+        }
         try {
+            AppLogger.i(
+                TAG,
+                "start quality=${config.qualityId} audio=${config.audioSource.name}"
+            )
             mediaProjection.registerCallback(projectionCallback, null)
 
             val metrics = DisplayMetrics()
@@ -74,16 +83,30 @@ class ScreenRecorder(
             @Suppress("DEPRECATION")
             wm.defaultDisplay.getRealMetrics(metrics)
 
+            AppLogger.d(
+                TAG,
+                "display=${metrics.widthPixels}x${metrics.heightPixels} dpi=${metrics.densityDpi}"
+            )
+
             val preferred = config.quality
             val params = EncoderCapability.resolve(
                 displayWidth = metrics.widthPixels,
                 displayHeight = metrics.heightPixels,
                 preferred = preferred
             )
+            if (params.downgraded) {
+                AppLogger.w(TAG, params.downgradeMessage ?: "quality downgraded to ${params.appliedPreset.id}")
+            }
+            AppLogger.i(
+                TAG,
+                "resolved ${params.width}x${params.height}@${params.fps}fps " +
+                    "vBitrate=${params.bitrate} aBitrate=${params.audioBitrate} preset=${params.appliedPreset.id}"
+            )
 
             val target = OutputFileHelper.create(context)
             output = target
             muxer = MediaMuxer(target.pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            AppLogger.i(TAG, "output=${target.displayName}")
 
             videoPtsBaseUs = -1L
             audioPtsBaseUs = -1L
@@ -113,8 +136,10 @@ class ScreenRecorder(
                 null,
                 null
             )
+            AppLogger.d(TAG, "VirtualDisplay created")
 
             encoder.start()
+            AppLogger.d(TAG, "VideoEncoder started")
 
             if (config.audioSource != AudioSourceMode.NONE) {
                 audioPipeline = AudioPipeline(
@@ -124,17 +149,21 @@ class ScreenRecorder(
                     onEncoded = { buffer, info -> writeSample(isVideo = false, buffer, info) },
                     onFormatChanged = { format -> onAudioFormat(format) }
                 ).also { it.start() }
+                AppLogger.i(TAG, "AudioPipeline started mode=${config.audioSource.name}")
+            } else {
+                AppLogger.i(TAG, "audio disabled")
             }
 
             listener.onStarted(params, target.displayName)
         } catch (t: Throwable) {
-            Log.e(TAG, "start failed", t)
+            AppLogger.e(TAG, "start failed", t)
             stopInternal(success = false, message = t.message ?: "启动录制失败")
             listener.onError(t.message ?: "启动录制失败")
         }
     }
 
     fun stop() {
+        AppLogger.i(TAG, "stop requested")
         stopInternal(success = true, message = null)
     }
 
@@ -143,6 +172,7 @@ class ScreenRecorder(
             val m = muxer ?: return
             if (videoTrack < 0) {
                 videoTrack = m.addTrack(format)
+                AppLogger.i(TAG, "video track=$videoTrack format=$format")
                 maybeStartMuxer()
             }
         }
@@ -153,6 +183,7 @@ class ScreenRecorder(
             val m = muxer ?: return
             if (audioTrack < 0) {
                 audioTrack = m.addTrack(format)
+                AppLogger.i(TAG, "audio track=$audioTrack format=$format")
                 maybeStartMuxer()
             }
         }
@@ -167,9 +198,10 @@ class ScreenRecorder(
         if (videoReady && audioReady) {
             m.start()
             muxerStarted = true
+            AppLogger.i(TAG, "MediaMuxer started pending=${pendingSamples.size}")
             flushPendingSamples()
-            // 确保 muxer 启动后尽快有关键帧，避免黑屏
             videoEncoder?.requestKeyFrame()
+            AppLogger.d(TAG, "requested keyframe after muxer start")
         }
     }
 
@@ -191,15 +223,16 @@ class ScreenRecorder(
         synchronized(lock) {
             if (!muxerStarted) {
                 if (pendingSamples.size >= MAX_PENDING_SAMPLES) {
-                    // 优先丢掉最旧的非关键视频帧，避免队列撑爆
                     val oldest = pendingSamples.peekFirst()
                     if (oldest != null &&
                         oldest.isVideo &&
                         oldest.info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME == 0
                     ) {
                         pendingSamples.removeFirst()
+                        stats.onPendingDropped()
                     } else if (pendingSamples.size >= MAX_PENDING_SAMPLES) {
                         pendingSamples.removeFirst()
+                        stats.onPendingDropped()
                     }
                 }
                 pendingSamples.addLast(PendingSample(isVideo, data, outInfo))
@@ -224,22 +257,26 @@ class ScreenRecorder(
         val baseRef = if (isVideo) videoPtsBaseUs else audioPtsBaseUs
         if (baseRef < 0) {
             if (isVideo) videoPtsBaseUs = rawPts else audioPtsBaseUs = rawPts
+            AppLogger.d(TAG, "${if (isVideo) "video" else "audio"} ptsBaseUs=$rawPts")
         }
         val base = if (isVideo) videoPtsBaseUs else audioPtsBaseUs
         var pts = (rawPts - base).coerceAtLeast(0L)
 
-        // 保证单调递增，避免部分播放器花屏/时长异常
         if (isVideo) {
             if (lastVideoPtsUs >= 0 && pts <= lastVideoPtsUs) {
                 pts = lastVideoPtsUs + 1
             }
             lastVideoPtsUs = pts
+            stats.onVideoSample(info.size)
         } else {
             if (lastAudioPtsUs >= 0 && pts <= lastAudioPtsUs) {
                 pts = lastAudioPtsUs + 1
             }
             lastAudioPtsUs = pts
+            stats.onAudioSample(info.size)
         }
+
+        stats.maybePerfLine()?.let { AppLogger.p(TAG, it) }
 
         val normalized = MediaCodec.BufferInfo().apply {
             set(0, info.size, pts, info.flags)
@@ -247,7 +284,8 @@ class ScreenRecorder(
         try {
             muxer?.writeSampleData(track, ByteBuffer.wrap(data), normalized)
         } catch (t: Throwable) {
-            Log.e(TAG, "writeSampleData failed", t)
+            stats.onWriteError()
+            AppLogger.e(TAG, "writeSampleData failed isVideo=$isVideo size=${info.size} pts=$pts", t)
         }
     }
 
@@ -255,23 +293,26 @@ class ScreenRecorder(
         if (!running.getAndSet(false) && videoEncoder == null && muxer == null) {
             return
         }
+        AppLogger.i(TAG, "stopping success=$success message=${message ?: "-"}")
+
         try {
             audioPipeline?.stop()
         } catch (t: Throwable) {
-            Log.w(TAG, "audio stop", t)
+            AppLogger.w(TAG, "audio stop", t)
         }
         audioPipeline = null
 
         try {
             virtualDisplay?.release()
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            AppLogger.w(TAG, "virtualDisplay release", t)
         }
         virtualDisplay = null
 
         try {
             videoEncoder?.stop()
         } catch (t: Throwable) {
-            Log.w(TAG, "video stop", t)
+            AppLogger.w(TAG, "video stop", t)
         }
         videoEncoder = null
 
@@ -282,11 +323,12 @@ class ScreenRecorder(
                     muxer?.stop()
                 }
             } catch (t: Throwable) {
-                Log.w(TAG, "muxer stop", t)
+                AppLogger.w(TAG, "muxer stop", t)
             }
             try {
                 muxer?.release()
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                AppLogger.w(TAG, "muxer release", t)
             }
             muxer = null
             muxerStarted = false
@@ -299,18 +341,22 @@ class ScreenRecorder(
             val savedOk = success && wasStarted
             if (out != null) {
                 OutputFileHelper.finalize(context, out, success = savedOk)
+                AppLogger.i(TAG, "finalize savedOk=$savedOk file=${out.displayName}")
             }
         }
 
         try {
             mediaProjection.unregisterCallback(projectionCallback)
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            AppLogger.w(TAG, "unregister projection callback", t)
         }
         try {
             mediaProjection.stop()
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            AppLogger.w(TAG, "projection stop", t)
         }
 
+        AppLogger.p(TAG, "session summary: ${stats.summary()}")
         listener.onStopped(success, message)
     }
 }
